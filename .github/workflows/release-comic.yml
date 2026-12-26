@@ -1,0 +1,71 @@
+name: Publish optional comics
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'image/comic/**'
+      - 'comic_version.txt'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+concurrency:
+  group: publish-comics
+  cancel-in-progress: false
+jobs:
+  release:
+    if: github.ref == 'refs/heads/main'
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: main
+      - name: Choose pack version
+        id: version
+        run: |
+          $ErrorActionPreference = 'Stop'
+          function Invoke-PackGit([string[]]$Params) {
+            & git @Params
+            if ($LASTEXITCODE -ne 0) { throw "git failed ($LASTEXITCODE)" }
+          }
+          $file = Join-Path $PWD 'comic_version.txt'
+          $v = (Get-Content -LiteralPath $file -Raw).Trim()
+          if ($v -notmatch '^\d+\.\d+\.\d+$') { throw "Invalid pack version $v" }
+          $tag = Invoke-PackGit -Params @('tag','--list',$v)
+          if ($tag) {
+            $diff = Invoke-PackGit -Params @('diff','--name-only',$v,'HEAD','--','image/comic')
+            if (!$diff) {
+              Write-Host 'Nothing to publish'
+              return
+            }
+            $previous = [version]$v
+            $v = "$($previous.Major).$($previous.Minor).$($previous.Build + 1)"
+            [IO.File]::WriteAllText($file, $v + [char]10)
+            Invoke-PackGit -Params @('config','user.name','github-actions[bot]')
+            Invoke-PackGit -Params @('config','user.email','41898282+github-actions[bot]@users.noreply.github.com')
+            Invoke-PackGit -Params @('add','--','comic_version.txt')
+            Invoke-PackGit -Params @('commit','-m',"chore: bump comic version to $v")
+            Invoke-PackGit -Params @('push','origin','HEAD:main')
+          }
+          $revision = Invoke-PackGit -Params @('rev-parse','HEAD')
+          "version=$v" >> $env:GITHUB_OUTPUT
+          "revision=$revision" >> $env:GITHUB_OUTPUT
+      - name: Package native PNGs
+        if: steps.version.outputs.version != ''
+        run: |
+          & (Join-Path $PWD '.github\Pack.ps1')
+      - name: Publish independent comic release
+        if: steps.version.outputs.version != ''
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          REVISION: ${{ steps.version.outputs.revision }}
+        run: |
+          [string[]]$params = @('release','create',$env:VERSION,'texture2d-comic.zip','--target',$env:REVISION,'--title',"可选漫画包 $env:VERSION",'--notes','含一格、四格及四格缩略图。仅供支持独立漫画包的插件使用，请勿填入基础贴图更新地址。')
+          & gh @params
+          if ($LASTEXITCODE -ne 0) { throw "Release failed ($LASTEXITCODE)" }
